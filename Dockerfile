@@ -8,6 +8,7 @@ WORKDIR /src
 COPY patches/ /tmp/
 
 ARG MIHOMO_VERSION
+ARG MIHOMO_VERSION_SUFFIX=""
 
 # Используем переданную версию или автоматически определяем последний stable-релиз
 RUN BUILDTIME=$(date -u '+%a %b %d %H:%M:%S UTC %Y') && \
@@ -20,7 +21,7 @@ RUN BUILDTIME=$(date -u '+%a %b %d %H:%M:%S UTC %Y') && \
     test -n "$TAG" && \
     git clone --depth=1 --branch "$TAG" --single-branch https://github.com/MetaCubeX/mihomo.git /src && \
     echo "Updating version.go with TAG=${TAG} and BUILDTIME=${BUILDTIME}" && \
-    sed -i "s|Version\s*=.*|Version = \"${TAG}\"|" constant/version.go && \
+    sed -i "s|Version\s*=.*|Version = \"${TAG}${MIHOMO_VERSION_SUFFIX}\"|" constant/version.go && \
     sed -i "s|BuildTime\s*=.*|BuildTime = \"${BUILDTIME}\"|" constant/version.go
 
 # SRC-IP-CIDR support in dns.fake-ip-filter
@@ -101,6 +102,7 @@ ENV GOCACHE=/var/cache/go-build \
 RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
     --mount=type=cache,id=mihomo-go-build,target=/var/cache/go-build \
     mkdir -p "$GOTMPDIR" && \
+    CGO_ENABLED=0 go test ./common/convert -count=1 && \
     echo "Building for $TARGETARCH $TARGETVARIANT" && \
     BUILD_TAGS="" && \
     if [ "$WITH_GVISOR" = "1" ]; then BUILD_TAGS="with_gvisor"; fi && \
@@ -123,6 +125,10 @@ RUN mkdir -p build/usr/bin build/etc && \
 COPY entrypoint.sh build/
 COPY mihomo-fs build/
 
+# Permit a pinned release from a fork without changing the upstream default.
+ARG HPWNR_RELEASE_REPO=wiktorbgu/hpwnr
+ARG HPWNR_RELEASE_TAG=latest
+ARG HPWNR_SHA256=""
 RUN set -eux; \
     case "$TARGETARCH-$TARGETVARIANT" in \
         amd64-*) HPWNR_ASSET="hpwnr-linux-x86_64" ;; \
@@ -132,7 +138,15 @@ RUN set -eux; \
         *) HPWNR_ASSET="" ;; \
     esac; \
     if [ -n "$HPWNR_ASSET" ]; then \
-        curl -fL --retry 3 "https://github.com/wiktorbgu/hpwnr/releases/latest/download/$HPWNR_ASSET" -o /tmp/build/usr/bin/hpwnr; \
+        if [ "$HPWNR_RELEASE_TAG" = "latest" ]; then \
+            HPWNR_URL="https://github.com/$HPWNR_RELEASE_REPO/releases/latest/download/$HPWNR_ASSET"; \
+        else \
+            HPWNR_URL="https://github.com/$HPWNR_RELEASE_REPO/releases/download/$HPWNR_RELEASE_TAG/$HPWNR_ASSET"; \
+        fi; \
+        curl -fL --retry 3 "$HPWNR_URL" -o /tmp/build/usr/bin/hpwnr; \
+        if [ -n "$HPWNR_SHA256" ]; then \
+            printf '%s  %s\n' "$HPWNR_SHA256" /tmp/build/usr/bin/hpwnr | sha256sum -c -; \
+        fi; \
         chmod 0755 /tmp/build/usr/bin/hpwnr; \
     fi
 

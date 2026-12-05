@@ -1,193 +1,71 @@
-name: Mihomo Docker Release
+name: Build ARM64 subscription fix
 
 on:
-  # Check for a new stable Mihomo release once a day
-  schedule:
-    - cron: "37 11 * * *"
-
-  # Manual build
+  push:
+    branches: [build/subscription-fix-image]
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Mihomo release tag (empty = latest)"
-        required: false
-        type: string
 
-permissions: {}
+permissions:
+  contents: read
+  packages: write
 
 concurrency:
-  group: mihomo-docker-release
+  group: fork-arm64-subscription-fix
   cancel-in-progress: false
 
 jobs:
-  resolve:
-    name: Resolve Mihomo version
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      build: ${{ steps.version.outputs.build }}
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      IMAGE: ghcr.io/nikolya-prodigy/mihomo-mikrotik
+      TAG: v1.19.34-subfix.1
+      HPWNR_SHA256: 83d545701025712f37452fcf8ed391bb2c933b52c9a6284310ab4e22ffeb84b3
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Resolve release version
-        id: version
-        env:
-          MANUAL_VERSION: ${{ inputs.version }}
-          EVENT_NAME: ${{ github.event_name }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build native ARM64 image
         shell: bash
         run: |
           set -euo pipefail
+          docker buildx build --platform linux/arm64 --load \
+            --provenance=false --sbom=false \
+            --build-arg MIHOMO_VERSION=v1.19.34 \
+            --build-arg MIHOMO_VERSION_SUFFIX=-subfix.1 \
+            --build-arg HPWNR_RELEASE_REPO=nikolya-prodigy/hpwnr \
+            --build-arg HPWNR_RELEASE_TAG=v1.0.3-subfix.1 \
+            --build-arg HPWNR_SHA256="$HPWNR_SHA256" \
+            --label "org.opencontainers.image.source=https://github.com/nikolya-prodigy/mihomo-mikrotik" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$TAG" --tag "$IMAGE:latest" .
 
-          if [ -n "$MANUAL_VERSION" ]; then
-            VERSION="${MANUAL_VERSION#refs/tags/}"
-          else
-            RELEASE_JSON=$(curl -fsSL \
-              --retry 3 \
-              --retry-delay 2 \
-              https://api.github.com/repos/MetaCubeX/mihomo/releases/latest)
+      - name: Verify ARM64 binaries and subscription conversion
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:$TAG")" = arm64
+          docker run --rm --entrypoint /usr/bin/mihomo "$IMAGE:$TAG" -v | grep -F 'v1.19.34-subfix.1'
+          docker run --rm --entrypoint /bin/sh "$IMAGE:$TAG" -c 'sha256sum /usr/bin/hpwnr' | grep -F "$HPWNR_SHA256"
+          synthetic='{"protocol":"vless","settings":{"address":"192.0.2.1","port":443,"id":"11111111-2222-4333-8444-555555555555"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"fingerprint":"edge","serverName":"sni.example.invalid"},"xhttpSettings":{"host":"host.example.invalid","path":"/synthetic","mode":"stream-up"}}}'
+          uri="$(printf '%s' "$synthetic" | docker run --rm -i --entrypoint /usr/bin/hpwnr "$IMAGE:$TAG" uri)"
+          grep -Fq 'fp=edge' <<< "$uri"
+          grep -Fq 'mode=stream-up' <<< "$uri"
+          grep -Fq 'path=%2Fsynthetic' <<< "$uri"
 
-            VERSION=$(jq -er '.tag_name | select(type == "string" and length > 0)' <<< "$RELEASE_JSON")
-          fi
-
-          if [ -z "$VERSION" ]; then
-            echo "ERROR: Unable to resolve Mihomo release"
-            exit 1
-          fi
-
-          PREVIOUS=$(sed -n 's/^mihomo=//p' .github/versions 2>/dev/null || true)
-
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$VERSION" != "$PREVIOUS" ]; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          echo "Current Mihomo release: $VERSION"
-          echo "Previous Mihomo release: ${PREVIOUS:-none}"
-
-  build:
-    name: Build ${{ matrix.variant }}
-    needs: resolve
-    if: needs.resolve.outputs.build == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: standard
-            tag: latest
-            version_suffix: ""
-            with_gvisor: "0"
-            upx: "0"
-          - variant: gvisor
-            tag: gvisor
-            version_suffix: "-gvisor"
-            with_gvisor: "1"
-            upx: "0"
-          - variant: upx
-            tag: upx
-            version_suffix: "-upx"
-            with_gvisor: "0"
-            upx: "1"
-          - variant: upx-gvisor
-            tag: upx-gvisor
-            version_suffix: "-upx-gvisor"
-            with_gvisor: "1"
-            upx: "1"
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GHCR
+      - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and publish
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: |
-            linux/amd64
-            linux/arm64
-            linux/arm/v7
-            linux/arm/v5
-          build-args: |
-            MIHOMO_VERSION=${{ needs.resolve.outputs.version }}
-            WITH_GVISOR=${{ matrix.with_gvisor }}
-            UPX=${{ matrix.upx }}
-          push: true
-          tags: |
-            ghcr.io/wiktorbgu/mihomo-mikrotik:${{ matrix.tag }}
-            ghcr.io/wiktorbgu/mihomo-mikrotik:${{ needs.resolve.outputs.version }}${{ matrix.version_suffix }}
-            docker.io/wiktorbgu/mihomo-mikrotik:${{ matrix.tag }}
-            docker.io/wiktorbgu/mihomo-mikrotik:${{ needs.resolve.outputs.version }}${{ matrix.version_suffix }}
-          cache-from: |
-            type=gha,scope=mihomo-standard
-            type=gha,scope=mihomo-gvisor
-            type=gha,scope=mihomo-upx
-            type=gha,scope=mihomo-upx-gvisor
-          cache-to: type=gha,mode=max,scope=mihomo-${{ matrix.variant }}
-
-  save-version:
-    name: Save processed Mihomo version
-    needs: [resolve, build]
-    if: needs.resolve.outputs.build == 'true' && needs.build.result == 'success'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: true
-
-      - name: Update processed version
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
+      - name: Publish verified image
         shell: bash
         run: |
           set -euo pipefail
-
-          mkdir -p .github
-          touch .github/versions
-
-          if grep -q '^mihomo=' .github/versions; then
-            sed -i "s/^mihomo=.*/mihomo=$VERSION/" .github/versions
-          else
-            echo "mihomo=$VERSION" >> .github/versions
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add .github/versions
-
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update Mihomo version to $VERSION"
-            git push
-          fi
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
+          docker buildx imagetools inspect "$IMAGE:$TAG"
